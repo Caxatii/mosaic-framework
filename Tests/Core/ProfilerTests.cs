@@ -118,7 +118,9 @@ namespace Mosaic.Core.Tests
             context.Profiler = new SimulationStats();
             var gun = new Gun(context.Commands);
 
-            context.Simulation.Tick(gun, 0.1f);
+            // Warm the profiler and the Tiered JIT paths used by the complete suite.
+            for (var i = 0; i < 1_000; i++)
+                context.Simulation.Tick(gun, 0.1f);
             var before = GC.GetAllocatedBytesForCurrentThread();
             for (var i = 0; i < 100; i++)
                 context.Simulation.Tick(gun, 0.1f);

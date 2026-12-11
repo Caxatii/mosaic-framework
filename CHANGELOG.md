@@ -5,6 +5,26 @@ versions follow the rules in the [README](README.md#versions).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-11
+
+MOSAIC 0.3.0 adds selective replication and client-side prediction to the existing simulation. Games can run the same movement, AI, and projectile systems locally and on the server, and choose which of those systems a client may predict.
+
+### Multiplayer
+
+- Replicate whole models per recipient while preserving entity IDs. Generated binary codecs handle model and command data. Event delivery checks entity references against the recipient's visibility policy.
+- Register held input and one-shot actions, authorize commands per player, and mark predictable systems in the tick schedule. Sessions handle late join, input replay, authoritative corrections, and confirmation of predicted spawns and presentation events.
+- Use the TCP transport for host and client sessions. All participants must run compatible builds. The project repository includes a playable Arena example and tools for testing with simulated delay. See the [networking guide](https://github.com/Caxatii/mosaic-framework/blob/v0.3.0/Documentation~/Networking.md) for setup and limits.
+
+### Simulation and entity lifecycle
+
+- Advance gameplay with `FixedStepClock` and run systems in a defined order with `SystemSchedule`. Schedule cancellable domain actions and restore or cancel scheduled commands by tick during prediction.
+- Track ownership with `World.Ownership` across transfers, detachment, and cascading destruction. Use `IBeforeDestroyHandler` for game-specific cleanup while an entity and its children are still accessible.
+
+### Model and view bindings
+
+- Bind existing model instances with `[Observable]` and `ViewBindings`. Bindings deliver an initial value and coalesce changes at the presentation boundary. `World.ComponentChanged` reports model additions, replacements, and removals.
+- Store typed enum flags on entities, initialize them with `EntityFlagDefinition<T>`, and observe changes with `ViewBindings.WatchFlag`.
+
 ## [0.2.0] - 2026-11-07
 
 ### Breaking

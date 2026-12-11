@@ -19,7 +19,7 @@ namespace Mosaic.Core
     /// Add and Remove on existing entities are buffered and become visible after the action;
     /// Destroy makes the entity unavailable at once, and its slot is released after the action.
     /// </summary>
-    public sealed class World
+    public sealed partial class World
     {
         private readonly List<uint> _generations = new();
         private readonly List<bool> _alive = new();
@@ -36,9 +36,26 @@ namespace Mosaic.Core
         private readonly List<EntityId> _drainedDestroyed = new();
 
         private readonly HashSet<(int Index, Type Type)> _pendingByType = new();
+        private readonly List<IBeforeDestroyHandler> _beforeDestroy = new();
+        private readonly List<EntityId> _destroyPath = new();
+        private readonly HashSet<EntityId> _destroying = new();
 
         private int _deferDepth;
+        private EntityFlagStore _flags;
+#if MOSAIC_BINDING_METRICS
+        internal long FlagReads { get; private set; }
+        internal bool HasFlagStore => _flags != null;
+#endif
 
+        public World() : this(false) { }
+
+        internal World(bool replica)
+        {
+            IsReplica = replica;
+            Ownership = new EntityOwnership(this);
+        }
+
+        public EntityOwnership Ownership { get; }
         public bool IsDeferred => _deferDepth > 0;
         public int Count { get; private set; }
 
@@ -46,8 +63,12 @@ namespace Mosaic.Core
 
         public event Action<EntityId, Type, string> StaleRead;
 
+        /// <summary>Signals an applied component addition, replacement or removal. Handlers can defer reads until Flush completes.</summary>
+        public event Action<EntityId, Type> ComponentChanged;
+
         public Entity Spawn(int kind)
         {
+            EnsureSpawnWritable(kind);
             if (kind == 0)
                 throw new ArgumentException("An entity needs a kind (its config id)", nameof(kind));
 
@@ -55,9 +76,18 @@ namespace Mosaic.Core
             if (IsDeferred)
                 _building.Add(entity.Id.Index, _buildingPool.Count > 0 ? _buildingPool.Pop() : new Dictionary<Type, IModel>());
 
-            Add(entity.Id, new Kind(kind));
-            _spawned.Add(entity.Id);
-            return entity;
+            try
+            {
+                TrackNetworkSpawn(entity.Id);
+                Add(entity.Id, new Kind(kind));
+                _spawned.Add(entity.Id);
+                return entity;
+            }
+            catch
+            {
+                AbortSpawn(entity);
+                throw;
+            }
         }
 
         public Entity Spawn(EntityDefinition definition)
@@ -66,9 +96,30 @@ namespace Mosaic.Core
                 throw new ArgumentNullException(nameof(definition));
 
             var entity = Spawn(definition.Id);
-            foreach (var part in definition.Parts)
-                Add(entity.Id, part.CreateModel());
-            return entity;
+            try
+            {
+                foreach (var part in definition.Parts)
+                    if (part is IEntityFlagDefinition initialFlag)
+                        initialFlag.Apply(entity);
+                    else
+                        Add(entity.Id, part.CreateModel());
+                return entity;
+            }
+            catch
+            {
+                AbortSpawn(entity);
+                throw;
+            }
+        }
+
+        private void AbortSpawn(Entity entity)
+        {
+            if (!entity.IsAlive)
+                return;
+
+            while (Ownership.FirstChildOf(entity.Id) is { } child)
+                Ownership.Detach(child);
+            FinishDestroy(entity.Id);
         }
 
         internal Entity CreateEntity()
@@ -87,6 +138,7 @@ namespace Mosaic.Core
                 _alive.Add(true);
             }
 
+            if (IsReplica) _generations[index] |= 0x80000000;
             Count++;
             return new Entity(new EntityId(index, _generations[index]), this);
         }
@@ -163,6 +215,7 @@ namespace Mosaic.Core
 
         public void Add(EntityId id, IModel component)
         {
+            EnsureModelStructureWritable(id);
             if (component == null)
                 throw new ArgumentNullException(nameof(component));
             EnsureAlive(id);
@@ -182,6 +235,7 @@ namespace Mosaic.Core
 
         public void Remove<T>(EntityId id) where T : class, IModel
         {
+            EnsureModelStructureWritable(id);
             EnsureAlive(id);
 
             if (!IsDeferred)
@@ -197,22 +251,108 @@ namespace Mosaic.Core
                 TrackPending(id, typeof(T));
         }
 
-        /// <summary>
-        /// The entity becomes unavailable at once: IsAlive is false, Get returns null, queries and systems skip it,
-        /// commands to it are rejected. Inside an action its slot is released and EntityDestroyed is published
-        /// when the action ends.
-        /// </summary>
+        public void RegisterBeforeDestroyHandler(IBeforeDestroyHandler handler) =>
+            _beforeDestroy.Add(handler ?? throw new ArgumentNullException(nameof(handler)));
+
+        /// <summary>Destroys the entity and its remaining owned subtree. Slot release stays deferred inside an action.</summary>
         public void Destroy(EntityId id)
         {
+            if (IsReplica)
+            {
+                EnsureWritable(); EnsureAlive(id);
+                if (!_provisional.Contains(id) && Prediction?.AllowsDespawn(new Entity(id, this)) != true)
+                    throw new InvalidOperationException("Prediction cannot destroy this entity.");
+                // Predicted removal is reversible and never invokes authority destruction hooks or cascades.
+                FinishDestroy(id); return;
+            }
+            EnsureModelStructureWritable(id);
             EnsureAlive(id);
+            if (_destroying.Contains(id))
+                return;
 
+            var start = _destroyPath.Count;
+            try
+            {
+                BeginDestroy(id);
+                while (_destroyPath.Count > start)
+                {
+                    var current = _destroyPath[_destroyPath.Count - 1];
+                    if (Ownership.FirstChildOf(current) is { } child)
+                    {
+                        // A nested Destroy can reach a child whose handlers are already running.
+                        // The call that started that child still owns its destruction.
+                        if (_destroying.Contains(child))
+                            Ownership.Release(child);
+                        else
+                            BeginDestroy(child);
+                        continue;
+                    }
+
+                    FinishDestroy(current);
+                    PopDestroy();
+                }
+            }
+            finally
+            {
+                while (_destroyPath.Count > start)
+                    PopDestroy();
+            }
+        }
+
+        private void BeginDestroy(EntityId id)
+        {
+            _destroying.Add(id);
+            _destroyPath.Add(id);
+            var entity = new Entity(id, this);
+            var handlers = _beforeDestroy.Count;
+            for (var i = 0; i < handlers; i++)
+                _beforeDestroy[i].BeforeDestroy(entity);
+        }
+
+        private void PopDestroy()
+        {
+            var top = _destroyPath.Count - 1;
+            _destroying.Remove(_destroyPath[top]);
+            _destroyPath.RemoveAt(top);
+        }
+
+        private void FinishDestroy(EntityId id)
+        {
+            _networkSpawns.Remove(id); _provisional.Remove(id);
+            _sharedSpawns.Remove(id);
+            _actionIdentities.Remove(id);
             _alive[id.Index] = false;
             Count--;
+            _flags?.Release(id);
 
             if (IsDeferred)
                 _pending.Add(PendingChange.Destroy(id));
             else
                 ReleaseSlot(id);
+            Ownership.Release(id);
+        }
+
+        internal bool HasFlag(EntityId id, FlagAddress flag)
+        {
+#if MOSAIC_BINDING_METRICS
+            FlagReads++;
+#endif
+            return _flags?.Has(id.Index, flag) ?? false;
+        }
+
+        internal void SetFlag(EntityId id, FlagAddress flag, bool enabled)
+        {
+            EnsureStructuralWritable();
+            if (enabled)
+                (_flags ??= new EntityFlagStore()).Set(id, flag, enabled);
+            else
+                _flags?.Set(id, flag, enabled);
+        }
+
+        internal Action ListenFlag(EntityId id, FlagAddress flag, Action changed, Action removed)
+        {
+            EnsureAlive(id);
+            return (_flags ??= new EntityFlagStore()).Listen(id, flag, changed, removed);
         }
 
         public EntityQuery<T> Query<T>() where T : class, IModel => new EntityQuery<T>(this, StoreOf<T>());
@@ -253,12 +393,14 @@ namespace Mosaic.Core
 
         public DeferScope Defer()
         {
+            EnsureWritable();
             _deferDepth++;
             return new DeferScope(this);
         }
 
         public void Flush()
         {
+            EnsureWritable();
             for (var i = 0; i < _pending.Count; i++)
             {
                 var change = _pending[i];
@@ -345,13 +487,20 @@ namespace Mosaic.Core
                 _stores[typeId] = store;
             }
 
+            var changed = ComponentChanged;
+            var previous = changed == null ? null : store.GetModel(id.Index);
             store.SetModel(id.Index, component);
+            if (!ReferenceEquals(previous, component))
+                NotifyComponentChanged(id, type);
         }
 
         private void ApplyRemove(EntityId id, Type type)
         {
-            if (_storesByType.TryGetValue(type, out var store))
-                store.Remove(id.Index);
+            if (!_storesByType.TryGetValue(type, out var store) || !store.Has(id.Index))
+                return;
+
+            store.Remove(id.Index);
+            NotifyComponentChanged(id, type);
         }
 
         private void ReleaseSlot(EntityId id)
@@ -364,7 +513,7 @@ namespace Mosaic.Core
             _destroyed.Add(id);
         }
 
-        private void EnsureAlive(EntityId id)
+        internal void EnsureAlive(EntityId id)
         {
             if (!IsAlive(id))
                 throw new EntityNotAliveException(id);

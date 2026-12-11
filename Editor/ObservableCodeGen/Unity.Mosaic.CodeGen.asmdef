@@ -1,0 +1,8 @@
+{
+    "name": "Unity.Mosaic.CodeGen",
+    "includePlatforms": ["Editor"],
+    "overrideReferences": true,
+    "precompiledReferences": ["Mono.Cecil.dll"],
+    "autoReferenced": false,
+    "noEngineReferences": true
+}

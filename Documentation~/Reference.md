@@ -11,9 +11,10 @@ For the ideas behind the design, see [Architecture](Architecture.md); for everyd
 
 | Assembly | Unity? | Contains |
 |---|---|---|
-| `Mosaic.Core` | no | world, buses, simulation, state machines, loading, settings, storage and migrations, random streams, logging, tracing, recording |
+| `Mosaic.Core` | no | world, buses, simulation, view bindings, state machines, loading, settings, storage and migrations, random streams, logging, tracing, recording |
 | `Mosaic.Unity` | yes | config assets, entity views, UI shell, file storage, Unity log |
 | `Mosaic.Unity.Editor` | editor only | inspectors and the Simulation window |
+| `Unity.Mosaic.CodeGen` | editor only | IL postprocessor for assemblies that use `[Observable]` |
 | `Mosaic.Testing` | no | architecture rules and helpers for game tests (editor and `dotnet test` only) |
 
 **Contents**
@@ -45,7 +46,7 @@ Stores entities and their components. One world per match (or per test, or per r
 | `Has<T>(id)` | `Get<T>(id) != null` |
 | `GetAll(id)` | all components of an entity (inspectors, debugging) |
 | `Add(id, component)` / `Remove<T>(id)` | adds or removes a component; buffered inside an action (see below) |
-| `Destroy(id)` | the entity becomes unavailable at once; its slot is released when the action ends |
+| `Destroy(id)` | runs the registered handlers and destroys the entity and its remaining owned subtree; slots are released at the end of the action |
 | `Query<T>()`, `Query<T1, T2>()`, `Query<T1, T2, T3>()` | all entities that have these components, without allocations |
 | `Query<…>().Without<TExcluded>()` | skips entities that have `TExcluded`; up to two `Without` per query |
 | `TryGetSingle<T>(out entity)`, `Single<T>()` | the one entity with `T` (a service entity such as a wave state). `TryGetSingle` returns `false` if there is none; both throw if there are several, `Single` also if there is none |
@@ -63,7 +64,9 @@ Stores entities and their components. One world per match (or per test, or per r
 |---|---|
 | `Spawn` and Add/Remove on the new entity | only `Get` on that entity; queries see it after the action |
 | Add/Remove on an existing entity | nobody until the action ends |
-| `Destroy` | everyone at once: the entity is gone |
+| `Ownership.Attach` / `Detach` | everyone immediately, including later code in the same action |
+| `entity.Flags.Add` / `Remove` | everyone immediately, including destruction handlers |
+| `Destroy` | the entity and its destroyed descendants are unavailable when the call returns |
 
 **Watch out**
 - Change the world inside an action (`Simulation.Run`, a system tick, a command handler). Outside an action changes
@@ -85,15 +88,119 @@ var wave = world.TryGetSingle<WaveState>(out var state) ? state.Get<WaveState>()
 `TryGetSingle` and `Single` see what `Query` sees: an entity spawned in the current action is not found until the
 action ends.
 
+### `EntityOwnership` and `IBeforeDestroyHandler`
+
+`World.Ownership` links entity lifetimes. Both IDs belong to that world. A child has at most one owner.
+Attaching a child to another owner moves its whole subtree, with the internal links intact.
+`Ownership.Released(child, formerOwner)` fires synchronously after a transfer, detach, or destruction
+ends an existing link. The index already reflects the change. The former owner can use the IDs to
+clear a game-specific slot even when the child has been destroyed. A direct transfer chooses an owner;
+the inventory operation also chooses the destination slot.
+
+```csharp
+world.Ownership.Attach(owner.Id, bag.Id);
+world.Ownership.Attach(bag.Id, item.Id);
+world.Ownership.Attach(recipient.Id, bag.Id);
+world.Ownership.Detach(bag.Id);
+```
+
+| Member | What it does |
+|---|---|
+| `Attach(owner, child)` | attaches or transfers two live entities; attaching to the current owner leaves the order unchanged |
+| `Detach(child)` | separates a live child and its subtree; a root stays a root |
+| `OwnerOf(child)` | returns the direct owner, or `null` for a root or unavailable ID |
+| `ChildrenOf(owner)` | returns a snapshot of direct children in attachment order; callers can detach during enumeration |
+
+Self-ownership and cycles throw `InvalidOperationException`. A stale or destroyed ID passed to `Attach` or
+`Detach` throws `EntityNotAliveException`. Validation finishes before changing any links. `ChildrenOf` reads
+only the requested owner's index entry. Cascades walk their live ownership edges without scanning all entities.
+
+Register game-specific policy when composing the world. This example moves some immediate children into the world,
+including any children of a dropped container.
+
+```csharp
+public sealed class DropCargoBeforeDestroy : IBeforeDestroyHandler
+{
+    private readonly Func<Entity, bool> _shouldDrop;
+    private readonly Action<Entity, Entity> _place;
+
+    public DropCargoBeforeDestroy(Func<Entity, bool> shouldDrop, Action<Entity, Entity> place)
+    {
+        _shouldDrop = shouldDrop;
+        _place = place;
+    }
+
+    public void BeforeDestroy(Entity owner)
+    {
+        var world = owner.World;
+        foreach (var id in world.Ownership.ChildrenOf(owner.Id))
+        {
+            if (world.Ownership.OwnerOf(id) == owner.Id &&
+                world.TryGetEntity(id, out var item) && _shouldDrop(item))
+            {
+                world.Ownership.Detach(id);
+                _place(owner, item);
+            }
+        }
+    }
+}
+
+// During composition, using the game's placement policy
+world.RegisterBeforeDestroyHandler(new DropCargoBeforeDestroy(cargo.CanDrop, cargo.Place));
+```
+
+`Entity.Destroy()` and `World.Destroy(id)` share one cascade. Each entity first runs its handlers in registration
+order while its components and ownership are available. The world then follows the current child links. A detached
+or transferred subtree survives unless its new owner is also destroyed. During an action, slot release and
+`EntityDestroyed` still happen at the structural flush. Calling `Destroy` again on an entity already being
+processed returns immediately. A nested call that reaches a child already being processed leaves its completion
+to the original call.
+
+If a handler throws, the exception propagates and the active cascade stops. Ownership edits and already
+completed deletions are kept. Entities whose destruction was interrupted remain alive and can be retried.
+Completed deferred deletions release their slots at the next `Flush`.
+
+Persist the game's own stable descriptors for owned items, then restore links with `Attach` using the live IDs
+created on load. Independent references such as a projectile's shooter remain ordinary game data.
+
 ### `Entity`
 
 A small struct that pairs an `EntityId` with its `World`, for convenient calls inside one method:
-`entity.Get<T>()`, `Has<T>()`, `Add(...)`, `Remove<T>()`, `Destroy()`, `IsAlive`, `IsBuilding`.
+`entity.Get<T>()`, `Has<T>()`, `Add(...)`, `Remove<T>()`, `Flags`, `Destroy()`, `IsAlive`, `IsBuilding`.
 
 **Watch out**
 - Unlike `World.Get<T>(id)`, every `Entity` method except `IsAlive` and `IsBuilding` **throws**
   `EntityNotAliveException` if the entity is not alive. That is on purpose: using a destroyed entity is a bug.
 - Don't keep an `Entity` in fields, components, commands or events. Keep the `EntityId`.
+
+### Entity flags
+
+Define a regular enum in each feature. Its numeric values are bit positions from 0 through 63.
+Two enum types can use the same position independently. Use distinct positions for distinct flags in one enum.
+
+```csharp
+public enum CombatFlag : byte
+{
+    Immortal = 0
+}
+
+entity.Flags.Add(CombatFlag.Immortal);
+bool immortal = entity.Flags.Has(CombatFlag.Immortal);
+entity.Flags.Remove(CombatFlag.Immortal);
+```
+
+Each closed enum type has an internal index and each world stores its own arrays of `ulong` masks.
+`Has` checks the entity generation, indexes the array and tests one bit in O(1) worst-case time.
+An absent mask reads as empty. The first write allocates mask storage. Adding an existing flag and removing
+an absent flag are idempotent. Out-of-range positions throw `ArgumentOutOfRangeException`.
+
+Flag writes are visible immediately, including in deferred actions and before-destroy handlers. Destruction
+discards the flags and cancels their pending view updates. A facade captured before destruction throws
+`EntityNotAliveException` when used afterward, including after its slot has been reused.
+
+To set a flag from authored content, derive a concrete serializable entity part from
+`EntityFlagDefinition<T>` and override `Flag`. Add that part to the entity config. `World.Spawn(definition)`
+applies it directly to the new entity's flags.
 
 ### `EntityId`
 
@@ -282,19 +389,78 @@ An action started inside another one (a command sent by AI from a system) runs i
 | Member | Use |
 |---|---|
 | `Run(Action)` | setup and one-off changes outside commands and systems (spawning the level, test setup) |
-| `Tick(ISystem, deltaTime)` | ticks one system as one action; the composition root calls it for each system in order |
+| `Tick(ISystem, deltaTime)` | ticks one system as one action; `SystemSchedule` uses it for each due system |
 | `IsRunning` | an action is in progress (a command sent now comes from inside the simulation) |
 | `World`, `Events`, `Trace` | the world, event bus and trace of this simulation |
 
 ```csharp
 context.Simulation.Run(() => field.SpawnPlayer());
-
-foreach (var system in _systems)
-    context.Simulation.Tick(system, deltaTime);
 ```
 
 **Watch out.** Calling `system.Tick(deltaTime)` directly skips all of the above: changes are not buffered and events
-are delivered late. Always go through `Simulation.Tick`.
+are delivered late. Register gameplay systems with `SystemSchedule`.
+
+### `FixedStepClock` and `SystemSchedule`
+
+The match owns one of each. The clock converts elapsed game time into fixed ticks, and the schedule dispatches
+the systems that are due.
+
+| Member | Use |
+|---|---|
+| `new FixedStepClock(ticksPerSecond: 60, maxTicksPerFrame: 8)` | configure the tick rate and maximum work per advance |
+| `Advance(elapsed, step, stop = null)` | accumulate elapsed seconds, invoke the callback for each due tick up to the cap, and return the number run. Unprocessed time is retained. A zero elapsed advance leaves it untouched. The optional predicate runs before each due tick |
+| `Step(step)` | advance exactly one tick without using the accumulated time |
+| `TickIndex`, `TicksPerSecond`, `StepSeconds` | the current tick (zero initially), the tick rate and the fixed delta. The index increments before the callback |
+| `Alpha` | remaining time in fixed steps, capped at 1. Pass it to presentation to interpolate successive snapshots |
+| `SystemSchedule.EveryTick(system)` | register a system for every tick with the fixed delta |
+| `SystemSchedule.Every(period, system)` | register a `TimeSpan` cadence. Each deadline dispatches on the first tick at or after it, beginning one period after tick zero. The system receives the configured period. Periods at or below one step dispatch every tick with the fixed delta |
+| `SystemSchedule.Tick(simulation, tickIndex, ticksPerSecond)` | dispatch due systems in registration order, each as a separate action |
+
+Game speed and pause control the elapsed time fed to the clock. Forwarding zero elapsed during pause also stops
+processing any outstanding backlog.
+
+### `DomainScheduler`
+
+`GameplayContext.Scheduler` runs one-shot domain actions on fixed ticks. The match calls `Tick` once per fixed
+tick, after applying external commands and recording the tick, before dispatching systems. Use this same tick path
+for live play, manual stepping and replay.
+
+| Member | Use |
+|---|---|
+| `After(TimeSpan delay, Action action)` | Run on the first tick at or after the deadline. The delay is measured from the scheduler's current tick, or tick zero before the first tick. Zero waits for the next scheduler tick. Negative delays throw `ArgumentOutOfRangeException`. |
+| `When(Func<bool> predicate, Action action)` | Check a pending condition once per scheduler phase. Run the action the first time the condition returns true. |
+| `ScheduledAction.Cancel()`, `Dispose()` | Cancel a pending registration. Both have the same effect and can be called repeatedly. |
+| `Tick(long tickIndex, int ticksPerSecond)` | Advance the scheduler and run its due actions for the match's fixed tick. Pass a strictly increasing tick index and a constant positive rate. Call from outside a simulation action. |
+
+```csharp
+// For example, a round command handler requests a start in two game seconds.
+var start = context.Scheduler.After(TimeSpan.FromSeconds(2), roundOperations.Start);
+// Store start if a later command can withdraw the request with start.Cancel().
+```
+
+Delay deadlines use globally scaled game time. For example, 25 ms from tick zero at 60 Hz becomes due at tick 2.
+An external command applied immediately before tick 10 registers against tick 9, the scheduler's latest tick.
+A zero-delay action requested by that command can therefore run in the scheduler phase of tick 10.
+Global slow motion changes how quickly fixed ticks arrive, and pausing suspends the scheduler as long as the
+match stops advancing. A callback's deadline stays fixed once registered. For a reload whose speed changes with
+equipment or a buff, advance a `Countdown` with `gameDelta * currentRate` each tick.
+
+Due delays and pending conditions are considered together in registration order. A condition sees the committed
+state of earlier actions in the same phase. Keep conditions read-only and derive their results from domain state.
+Each callback runs through `Simulation.Run`, so its structural changes and events are processed before the next
+registration is considered. Use callbacks to invoke domain Operations. Registrations made within the scheduler
+phase can first run on the next tick, even if a new condition is already true. Cancelling a registration before
+its turn takes effect immediately.
+
+An exception from a condition propagates and leaves its registration pending. An exception from an action
+propagates after that registration has been consumed. Registrations the phase did not reach remain pending for a
+later tick.
+
+Replay rebuilds registrations from the same initial domain setup, recorded commands and ticks. The scheduler
+holds runtime delegates and handles and has no snapshot API. To preserve a pending action in a save, store
+game-owned data such as the action kind, target ID and remaining game time, then rebuild the registration on
+load. For an entity-bound timer with visible progress, use a `Countdown` in the model and save its duration
+and remaining time.
 
 ### `Countdown`
 
@@ -326,8 +492,9 @@ public sealed class Weapon : IModel
 }
 ```
 
-A delayed action ("explode in 3 s") is a component with a `Countdown` and a system that calls Operations when it is
-done, not a callback: a component is saved, replayed and seen in the World inspector.
+A grenade fuse is a component with a `Countdown` and a system that calls Operations when the fuse expires.
+The timer follows the entity's lifetime and can expose progress to Queries and the World inspector. Use
+`DomainScheduler` for one-shot work with a fixed delay or a condition, and `SystemSchedule` for recurring work.
 
 ### `ISystem` and `EntitySystem<…>`
 
@@ -348,7 +515,7 @@ internal sealed class WeaponSystem : EntitySystem<Weapon>
 ```
 
 **Watch out**
-- A system runs only if the composition root adds it to the tick list. Creating it is not enough.
+- The composition root registers game systems with `SystemSchedule` to set their cadence and order.
 - Implement `ISystem` directly only for systems that don't loop over entities (a wave timer, a spawner).
 
 ### `ICommand` and `IEntityCommand`
@@ -584,12 +751,12 @@ The screen side of the same idea is `ScreenStateMachine` (section 7).
 
 ### `GameClock`
 
-The time of a match: pause held by several owners, slow motion, hit stops. The flow state that runs the match owns
-the clock; the match only receives the step.
+Scales real frame time for pause, slow motion and hit stops. The flow state owns this clock and passes its output
+to the match's fixed-step accumulator.
 
 | Member | Use |
 |---|---|
-| `Advance(realDelta)` | the game step for this frame: `Match.Tick(Clock.Advance(deltaTime))`. 0 on pause |
+| `Advance(realDelta)` | the elapsed game time for this frame, passed to `Match.Advance`. Zero on pause |
 | `HoldPause()` | the game stands until every hold is disposed; a second `Dispose` does nothing |
 | `SlowDown(scale, realSeconds = ∞)` | multiplies the speed until disposed or for some real time; `SlowDown(0, 0.08f)` is a hit stop |
 | `BaseScale` | the speed without slowdowns, for a debug fast-forward |
@@ -599,7 +766,7 @@ the clock; the match only receives the step.
 ```csharp
 // GameplayState
 public GameClock Clock { get; } = new GameClock();
-protected override void Tick(float deltaTime) => Match.Tick(Clock.Advance(deltaTime));
+protected override void Tick(float deltaTime) => Match.Advance(Clock.Advance(deltaTime));
 
 // a hit stop when an enemy dies: the flow state reacts, not a domain subscriber
 _died = Match.Context.Events.Subscribe<EntityDied>(_ => Clock.SlowDown(0, realSeconds: 0.06f));
@@ -608,7 +775,7 @@ _died = Match.Context.Events.Subscribe<EntityDied>(_ => Clock.SlowDown(0, realSe
 _matchView.LateTick(_state.Clock.Delta);
 ```
 
-The recording stores the game steps, so slow motion and hit stops replay the same.
+The recording stores the ticks that ran. The real-time pacing of pauses and slow motion is presentation state.
 
 ### `ILoadOperation`, `LoadOperation`, `ManualLoadOperation`
 
@@ -870,21 +1037,22 @@ the simulation itself (AI from a system, reactions) are not recorded, because a 
 | Member | Use |
 |---|---|
 | `CommandBus.Recording = recording` | start recording commands; set back to `null` to stop |
-| `RecordTick(deltaTime)` | call in your tick loop before ticking systems (zero and negative steps are ignored) |
+| `RecordTick(deltaTime)` | record each simulation tick after applying external commands, before the scheduler and systems run. For a fixed-step match, pass the fixed step |
 | `RecordCommand(command, result)` | record a command yourself (for input that doesn't go through this bus, for example from the network) |
 | `Entries`, `TickCount` | what was recorded |
 | `Header` | free key-value metadata (game version, difficulty, seed) |
 | `Play(bus, tick)` | replay into a fresh world: commands through `bus`, steps through `tick`. Returns the first `ReplayDivergence`, or `null` if every command got the same result |
 
 ```csharp
-var divergence = ReplayFormat.Read(text).Play(match.Context.Commands, match.Tick);
+var divergence = ReplayFormat.Read(text).Play(match.Context.Commands, _ => match.Step());
 Assert.That(divergence, Is.Null, divergence?.ToString());
 ```
 
 A `ReplayDivergence` says where the replay went another way: `Entry` (index), `Tick` (steps before it), `Command`,
 `Expected` and `Actual` results.
 
-**Watch out.** A match repeats only from the same starting point (content, seed, saved progress) in the same build.
+The example assumes the replay's fixed tick rate matches the fresh match. A match using floating-point math
+repeats with the same ordered inputs, platform, build, content and initial state.
 Anything that changes the match without a command (Unity's `Time` or `Random` in rules, presentation calling
 Operations) makes the replay diverge.
 
@@ -896,8 +1064,8 @@ can be recorded; a good architecture test is "every command type of the game can
 
 ### `WorldFingerprint`
 
-`Of(world)` is a short hash of the whole world; `Describe(world)` is the text it is computed from: every entity with
-the public properties of its components. Compare fingerprints to check that a replay ended in the same state, and
+`Of(world)` is a short hash of the whole world. `Describe(world)` combines the public data of its components with
+the ordered ownership links. Compare fingerprints to check that a replay ended in the same state, and
 diff the descriptions to see where it went wrong.
 
 ---
@@ -975,6 +1143,55 @@ together with the spawner.
 `ToNumerics()` goes the other way. The domain uses `System.Numerics` because it has no Unity.
 
 ---
+
+### `ObservableAttribute` and `ViewBindings`
+
+Mark the model's instance auto-properties with `[Observable]`. The supported form is a non-virtual
+property on a non-generic class with a getter and an ordinary setter, including a private setter.
+Each setter assigns its value and marks the matching subscriptions dirty when the value changed under
+`EqualityComparer<T>.Default`. Assign through the setter, including when updating a model from a save.
+Subscriptions belong to the model instance. A shallow copy made with `MemberwiseClone` can be
+bound independently, even if the original already has active subscriptions.
+
+The presentation owner creates a `ViewBindings` and passes it to its existing presenters. The presenter
+resolves the model and widget when the view appears, then retains the returned token for that widget.
+
+```csharp
+if (world.Get<Health>(id) is { } health && view.TryGet<HealthBarView>(out var bar))
+{
+    var healthToken = bindings.Watch(id, health, h => h.Current, h => h.Max,
+        (current, max) => bar.Set(max > 0 ? current / max : 0f));
+    var flagToken = bindings.WatchFlag(new Entity(id, world), CombatFlag.Immortal, bar.SetImmortal);
+    // Store both tokens with the widget and dispose them before pooling the view.
+}
+```
+
+| Member | What it does |
+|---|---|
+| `Watch(id, model, selector, apply)` | binds one property, applies its initial value immediately and returns an `IDisposable` |
+| `Watch(id, model, first, second, apply)` | binds two properties and delivers their latest values together |
+| `WatchFlag(entity, flag, apply)` | delivers the current bool immediately, then queues changes to that exact flag; returns an `IDisposable` |
+| `Flush()` | delivers queued bindings once per call. Call after `EventFeed.Deliver()` and after applying pending view/model changes |
+| `Unbind(id)` | detaches every binding for this entity in this set |
+| `Dispose()` | detaches the whole set. The set cannot be reused |
+
+The selectors must directly select marked properties, such as `h => h.Current`. A getter delegate is
+prepared during registration. Keep model writes and binding operations on the gameplay/presentation thread.
+A callback can detach a pending binding before its turn. If a callback dirties a binding that has already
+been delivered, that update is queued for the next `Flush()`.
+
+The health bar caches the latest ratio and immortality state. Each update selects the color from both values.
+Immortality takes priority while active. When it ends, the view selects the color for the latest health ratio.
+Use `WatchFlag` when a flag is the gameplay rule for immunity, as in the arena's damage operations. If an
+effect system computes immunity from multiple sources, use `Watch` on its resulting observable state.
+
+For live component replacement, use `World.ComponentChanged` to collect relevant entity IDs. Re-read the
+component after the world's structural flush, dispose the old token and register the current instance if
+both the model and view still exist. `EntityViews.Removed` is the place to detach a widget before pooling.
+
+Unity runs the postprocessor for source assemblies that reference `Mosaic.Core`, including Player compilation.
+The repository's standalone .NET tests use the shared transform through
+`Tools/ObservableCodeGen/ObservableCodeGen.targets`. Runtime updates use ordinary typed delegates.
 
 ## 7. UI shell
 
@@ -1297,6 +1514,7 @@ public void Roles_hold() => Assert.That(Rules.CheckAll(), Is.Empty);
 
 ```csharp
 using var died = new EventRecorder<EntityDied>(match.Context.Events);
-TickLoop.Run(match.Tick, seconds: 3);
+for (var tick = 0; tick < 180; tick++) // Three seconds at 60 Hz.
+    match.Step();
 Assert.That(died.Count, Is.EqualTo(1));
 ```

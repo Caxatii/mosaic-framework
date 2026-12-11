@@ -129,6 +129,6 @@ namespace Mosaic.Core
         public double AverageMilliseconds => Calls == 0 ? 0 : TotalMilliseconds / Calls;
 
         public override string ToString() =>
-            $"{Name}: {Calls} calls, {TotalMilliseconds:0.###} ms total, {AverageMilliseconds * 1000:0.#} µs average, {MaxMilliseconds * 1000:0.#} µs max";
+            $"{Name}: {Calls} calls, {TotalMilliseconds:0.###} ms total, {AverageMilliseconds * 1000:0.#} us average, {MaxMilliseconds * 1000:0.#} us max";
     }
 }

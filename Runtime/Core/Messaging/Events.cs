@@ -49,6 +49,7 @@ namespace Mosaic.Core
         private readonly Dictionary<Type, Channel> _channels = new Dictionary<Type, Channel>();
         private readonly Queue<Channel> _order = new Queue<Channel>();
         private readonly ILog _log;
+        private int _dispatchDepth;
 
         public EventBus(ILog log, int maxEventsPerDispatch = 10000)
         {
@@ -59,17 +60,19 @@ namespace Mosaic.Core
         public bool ThrowOnSubscriberException { get; set; }
         public int MaxEventsPerDispatch { get; }
         public int PendingCount => _order.Count;
+        internal bool IsDispatching => _dispatchDepth != 0;
 
         internal SimulationTrace Trace { get; set; }
 
         internal ISimulationProfiler Profiler { get; set; }
+        internal World ActionWorld { get; set; }
 
         public void Publish<T>(in T message) where T : struct, IEvent
         {
             Trace?.Line("+ " + TraceFormat.Of(message));
 
             var channel = ChannelOf<T>();
-            channel.Pending.Enqueue(message);
+            channel.Pending.Enqueue((message, ActionWorld?.EventAction(typeof(T)) ?? default));
             _order.Enqueue(channel);
         }
 
@@ -83,21 +86,26 @@ namespace Mosaic.Core
 
         public void Dispatch(Action afterEachSubscriber = null)
         {
-            var delivered = 0;
-
-            while (_order.Count > 0)
+            _dispatchDepth++;
+            try
             {
-                if (++delivered > MaxEventsPerDispatch)
-                {
-                    _log.Error($"EventBus: more than {MaxEventsPerDispatch} events in one action, queue dropped ({_order.Count} events)");
-                    foreach (var channel in _channels.Values)
-                        channel.ClearPending();
-                    _order.Clear();
-                    return;
-                }
+                var delivered = 0;
 
-                _order.Dequeue().DeliverNext(this, afterEachSubscriber);
+                while (_order.Count > 0)
+                {
+                    if (++delivered > MaxEventsPerDispatch)
+                    {
+                        _log.Error($"EventBus: more than {MaxEventsPerDispatch} events in one action, queue dropped ({_order.Count} events)");
+                        foreach (var channel in _channels.Values)
+                            channel.ClearPending();
+                        _order.Clear();
+                        return;
+                    }
+
+                    _order.Dequeue().DeliverNext(this, afterEachSubscriber);
+                }
             }
+            finally { _dispatchDepth--; }
         }
 
         internal void ClearPending()
@@ -139,7 +147,7 @@ namespace Mosaic.Core
             private int _delivering;
             private bool _hasDisposed;
 
-            public readonly Queue<T> Pending = new Queue<T>();
+            public readonly Queue<(T Message, ActionToken Action)> Pending = new();
 
             public IDisposable Add(Action<T> handler)
             {
@@ -150,7 +158,9 @@ namespace Mosaic.Core
 
             public override void DeliverNext(EventBus bus, Action afterEachSubscriber)
             {
-                var message = Pending.Dequeue();
+                var envelope = Pending.Dequeue();
+                var message = envelope.Message;
+                using var action = bus.ActionWorld?.EnterAction(envelope.Action) ?? default;
                 var count = _subscribers.Count;
 
                 _delivering++;

@@ -70,6 +70,10 @@ namespace Mosaic.Core
             _queue.ClearPending();
         }
 
-        private void Forward<T>(T message) where T : struct, IEvent => _queue.Publish(message);
+        private void Forward<T>(T message) where T : struct, IEvent
+        {
+            if (_context?.IsReplaying == true || _simulation?.World.Prediction?.IsReplaying == true) return;
+            _queue.Publish(message);
+        }
     }
 }

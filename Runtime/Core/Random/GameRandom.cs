@@ -13,7 +13,8 @@ namespace Mosaic.Core
         private const double ToUnitDouble = 1.0 / (1UL << 53);
         private const float ToUnitFloat = 1f / (1 << 24);
 
-        public GameRandom(ulong seed) => State = seed;
+        public GameRandom(ulong seed) { Seed = seed; State = seed; }
+        public ulong Seed { get; }
 
         public GameRandom(int seed) : this(unchecked((ulong)seed)) { }
 

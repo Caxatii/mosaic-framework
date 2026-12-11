@@ -13,13 +13,13 @@ namespace Mosaic.Testing
     /// </summary>
     public sealed class ArchitectureRules
     {
-        private static readonly Type[] WorldMutators = { typeof(World), typeof(Entity) };
+        private static readonly Type[] WorldMutators = { typeof(World), typeof(Entity), typeof(EntityFlags) };
         private static readonly string[] WorldMutatorNames = { "Add", "Remove", "Destroy", "Spawn", "Flush" };
 
         private static readonly Type[] Infrastructure =
         {
             typeof(World), typeof(Entity), typeof(IEventBus), typeof(EventBus), typeof(Simulation),
-            typeof(CommandBus), typeof(ICommandBus), typeof(GameplayContext),
+            typeof(CommandBus), typeof(ICommandBus), typeof(GameplayContext), typeof(EntityOwnership), typeof(EntityFlags),
         };
 
         private readonly Assembly[] _assemblies;
@@ -144,7 +144,9 @@ namespace Mosaic.Testing
             (member.DeclaringType == typeof(ICommandBus) || member.DeclaringType == typeof(CommandBus));
 
         private static bool IsWorldMutation(MemberInfo member) =>
-            WorldMutators.Contains(member.DeclaringType) && WorldMutatorNames.Contains(member.Name);
+            WorldMutators.Contains(member.DeclaringType) && WorldMutatorNames.Contains(member.Name) ||
+            member.DeclaringType == typeof(EntityOwnership) &&
+            (member.Name == nameof(EntityOwnership.Attach) || member.Name == nameof(EntityOwnership.Detach));
 
         private static bool IsModelMutator(MemberInfo member) =>
             member is MethodInfo method && IsModel(method.DeclaringType) &&

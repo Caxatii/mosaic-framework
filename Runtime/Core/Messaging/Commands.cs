@@ -19,15 +19,18 @@ namespace Mosaic.Core
 
     public readonly struct CommandResult
     {
-        private CommandResult(bool isOk, Enum reason)
+        private CommandResult(bool isOk, Enum reason, bool pending = false)
         {
             IsOk = isOk;
             Reason = reason;
+            IsPending = pending;
         }
 
         public static CommandResult Ok => new CommandResult(true, null);
 
         public bool IsOk { get; }
+        public bool IsPending { get; }
+        public static CommandResult Pending => new CommandResult(false, null, true);
 
         public Enum Reason { get; }
 
@@ -37,7 +40,7 @@ namespace Mosaic.Core
         public static CommandResult Rejected(Enum reason) =>
             new CommandResult(false, reason ?? throw new ArgumentNullException(nameof(reason)));
 
-        public override string ToString() => IsOk ? "Ok" : $"Rejected({Reason})";
+        public override string ToString() => IsPending ? "Pending" : IsOk ? "Ok" : $"Rejected({Reason})";
 
         private static class BoxedReason<TReason> where TReason : struct, Enum
         {
@@ -85,6 +88,9 @@ namespace Mosaic.Core
 
         public CommandResult Send<TCommand>(in TCommand command) where TCommand : struct, ICommand
         {
+            var prediction = _simulation.World.Prediction;
+            if (prediction != null && !prediction.AllowsCommand(command))
+                return CommandResult.Rejected(PredictionError.NotPredicted);
             if (!_routes.TryGetValue(typeof(TCommand), out var handler))
                 throw new InvalidOperationException($"Command {typeof(TCommand).Name} has no handler");
 

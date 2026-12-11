@@ -160,8 +160,8 @@ namespace Mosaic.Editor
                 GUILayout.Label("Work", EditorStyles.miniBoldLabel);
                 GUILayout.Label("Calls", EditorStyles.miniBoldLabel, GUILayout.Width(70));
                 GUILayout.Label("Total ms", EditorStyles.miniBoldLabel, GUILayout.Width(80));
-                GUILayout.Label("Avg µs", EditorStyles.miniBoldLabel, GUILayout.Width(70));
-                GUILayout.Label("Max µs", EditorStyles.miniBoldLabel, GUILayout.Width(70));
+                GUILayout.Label("Avg us", EditorStyles.miniBoldLabel, GUILayout.Width(70));
+                GUILayout.Label("Max us", EditorStyles.miniBoldLabel, GUILayout.Width(70));
             }
 
             _scroll = EditorGUILayout.BeginScrollView(_scroll);

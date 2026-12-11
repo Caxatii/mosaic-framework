@@ -631,12 +631,11 @@ guarantees that a destroyed entity can't be used, and a bug that tries anyway is
 
 **Situation.** An ability has a cooldown, a grenade explodes three seconds after it is thrown.
 
-**Don't.** Write the same `TimeLeft -= deltaTime` in every model with its own rounding, or schedule a callback
-(`Delay(3, () => Explode(grenade))`).
+**Don't.** Write the same `TimeLeft -= deltaTime` in every model with its own rounding, or leave an entity's
+fuse in a callback that can outlive it.
 
 **What goes wrong.** Hand-written timers go negative, report "finished" twice or never, and a repeating one loses the
-overshoot every step. A callback can't be saved, replayed or seen in the World inspector, and it keeps running after
-the grenade is gone.
+overshoot every step. A model timer follows the lifetime of its entity and can expose its remaining time to Queries.
 
 **Do.** Keep a `Countdown` in the model and let a system advance it:
 
@@ -662,7 +661,34 @@ internal sealed class FuseSystem : EntitySystem<Fuse>
 }
 ```
 
-**Why.** The delay is state like any other: saved, replayed, paused with the game, gone with its entity.
+**Why.** The fuse is ordinary model state. It follows game pause, is rebuilt by replay, and goes away with its
+entity. The game's save document can store its duration and remaining time.
+
+If the timer responds to a rate that can change while it runs, read the current rate on each update:
+
+```csharp
+_reload = _reload.Advance(gameDelta * currentRate);
+```
+
+Here `gameDelta` already follows the match's speed and pause. `currentRate` is the local multiplier from domain
+state. A rate of zero holds progress, and a later rate change affects only future steps.
+
+Use `GameplayContext.Scheduler` for a one-shot match or feature action with a fixed game-time delay or a condition
+that can be checked once per tick. Register from domain code, call Operations from the action, and retain the handle
+if the feature may cancel it. Use `Countdown` for timers whose remaining time is model state. Register recurring
+simulation work with `SystemSchedule`.
+
+```csharp
+// In match assembly, with the Operations instance and Queries already wired.
+var start = context.Scheduler.When(() => roundQueries.AllPlayersReady, roundOperations.Start);
+
+// If this start request is withdrawn before it runs.
+start.Cancel();
+```
+
+In this example, `roundQueries.AllPlayersReady` reads domain state reproduced by setup and recorded commands. If the
+request must survive a saved game, save the game's pending-start state and rebuild the registration on load. See
+[DomainScheduler](Reference.md#domainscheduler) for ordering, cancellation and replay.
 
 ---
 
@@ -758,19 +784,16 @@ targets were already gone.
 
 **Don't.** Register systems from several places, or rely on "the order in which features were added".
 
-**Do.** Keep the tick order in one list, with a one-line reason for each position.
+**Do.** Register systems in one `SystemSchedule`, with a one-line reason for each position.
 
 ```csharp
-_systems = new ISystem[]
-{
-    brains,        // decide: AI sends commands for this tick
-    weapons,       // timers: cooldowns and reloads
-    buffs,         // modifiers before anything uses them
-    movement,      // move
-    projectiles,   // hits, after movement so they see new positions
-    corpses,       // clean up the dead
-    waves,         // spawn the next wave last
-};
+_schedule.EveryTick(brains);       // AI sends commands for this tick
+_schedule.EveryTick(weapons);      // cooldowns and reloads
+_schedule.EveryTick(buffs);        // modifiers before anything uses them
+_schedule.EveryTick(movement);
+_schedule.EveryTick(projectiles);  // hit checks see the new positions
+_schedule.EveryTick(corpses);      // clean up the dead
+_schedule.EveryTick(waves);        // spawn the next wave last
 ```
 
 **Why.** Order is part of the game rules. When it is written down in one place, a change to it is visible in a code
@@ -816,8 +839,8 @@ long as the bus does.
 
 **Situation.** You wrote a `RegenerationSystem`. It compiles, but nothing regenerates.
 
-Systems do not tick by themselves. Something has to call them every frame, in the right order, inside a simulation
-action. In Mosaic that "something" is the composition root (the match class), and it does it in three steps.
+The match registers systems and advances its clock. The schedule runs each due system as a simulation action,
+in registration order.
 
 **Step 1. Create the system in the composition root,** after everything it depends on:
 
@@ -827,45 +850,43 @@ HealthOperations = new HealthOperations(events, armor, buffs, items);
 var regeneration = new RegenerationSystem(Context, HealthOperations);
 ```
 
-**Step 2. Put it into the tick list,** at the position where it makes sense (see 4.3):
+**Step 2. Register it in the schedule** at the position where it makes sense (see 4.3).
 
 ```csharp
-_systems = new ISystem[]
-{
-    brains,
-    weapons,
-    buffs,
-    regeneration,   // after buffs: a "no regen" debuff must already be applied
-    movement,
-    projectiles,
-    corpses,
-    waves,
-};
+_schedule.EveryTick(buffs);
+_schedule.Every(TimeSpan.FromMilliseconds(100), regeneration); // after buffs
+_schedule.EveryTick(movement);
 ```
 
-**Step 3. Tick the list through `Simulation`,** once per frame, from one place:
+Use `EveryTick` to run once per fixed step. A periodic system first runs on the tick at or after its first
+deadline, then at or after each subsequent deadline measured from tick zero. At 60 Hz, a 25 ms period is due on
+ticks 2, 3, 5 and 6, each time with `deltaTime` of 0.025 seconds. Periods shorter than one step run once per tick
+with the fixed step as their delta.
+
+**Step 3. Advance the clock** with elapsed game time from the gameplay state.
 
 ```csharp
-// Match.Tick, called by the gameplay state every frame (and not during pause)
-public void Tick(float deltaTime)
-{
-    if (deltaTime <= 0)
-        return;
+private readonly FixedStepClock _clock = new FixedStepClock();
+private readonly SystemSchedule _schedule = new SystemSchedule();
 
-    Context.Commands.Recording?.RecordTick(deltaTime);
-    foreach (var system in _systems)
-        Context.Simulation.Tick(system, deltaTime);   // each system tick is one action
+public int Advance(double elapsedSeconds) => _clock.Advance(elapsedSeconds, Step);
+
+private void Step()
+{
+    Context.Commands.Recording?.RecordTick(_clock.StepSeconds);
+    Context.Scheduler.Tick(_clock.TickIndex, _clock.TicksPerSecond);
+    _schedule.Tick(Context.Simulation, _clock.TickIndex, _clock.TicksPerSecond);
 }
 ```
 
-Step 3 is written once per game. After that, adding a system is steps 1 and 2.
+Apply that tick's external input commands before recording the tick. Replay runs the same tick path after
+it supplies the recorded commands. Step 3 is written once per game. After that, adding a system is steps 1 and 2.
 
-**How each role gets connected.** Systems are the only role that must be added to a list. The others connect
-themselves when they are constructed:
+**How each role gets connected**
 
 | Role | How it is connected | What happens if you forget |
 |---|---|---|
-| System | created **and** added to the tick list | never runs, no error |
+| System | created and registered in the schedule | never runs, no error |
 | CommandHandler | created; its constructor calls `On<TCommand>(...)` | `Send` throws "has no handler" |
 | Reaction | created; its constructor calls `On<TEvent>(...)`; keep it if you need to `Dispose` it | the consequence never happens, no error |
 | Operations, Evaluator | created and passed to whoever needs them | does not compile |
@@ -899,8 +920,7 @@ public RegenerationSystem(GameplayContext context, ...) : base(context) => Syste
 
 The order now depends on the order constructors happen to run in, and there is a static list again (see 4.2).
 
-**Why.** One list, one place, one way of ticking: anyone can open the composition root and see every system the
-game runs and in what order. A system that is not in the list does not run, which is easy to spot in a review.
+The composition root shows every system the game runs, its cadence and its order relative to other systems.
 
 
 ## 4.6 A part that another feature has to serve
@@ -1140,16 +1160,15 @@ protected override void OnEnter() =>
 
 protected override void Tick(float deltaTime)
 {
-    if (!IsPaused)
-        Match.Tick(deltaTime);
+    Match.Advance(deltaTime, stop: () => IsPaused || _result.HasValue);
 
     if (_result is { } result)               // the tick is over, the world is consistent
         Go(new ResultState(Context, Match, result));
 }
 ```
 
-**Why.** A state change is a big event: things get created and destroyed. It should happen between actions, when
-the simulation is not halfway through anything.
+The stop predicate ends the batch before another tick starts. The terminal tick finishes every scheduled
+system and event delivery before `Go` disposes the old state.
 
 ## 6.2 The screen decides where the game goes
 
@@ -1286,13 +1305,13 @@ protected override void PauseRequested(bool requested)
 public GameClock Clock { get; } = new GameClock();
 public bool CanPause => true;                 // false in a network match
 public IDisposable HoldPause() => Clock.HoldPause();
-protected override void Tick(float deltaTime) => Match.Tick(Clock.Advance(deltaTime));
+protected override void Tick(float deltaTime) => Match.Advance(Clock.Advance(deltaTime));
 ```
 
 **Why.** A pause is held for as long as anyone needs it, and released only when the last holder lets go. Holds are
 `IDisposable`, so a window that closes for any reason (Escape, screen change, an exception) releases its hold.
-`GameClock` does the counting, and slow motion and hit stops go through it the same way (`SlowDown`), so they stop
-the simulation, not the menus.
+`GameClock` handles holds, slow motion and hit stops. Its output feeds `FixedStepClock`, which advances with
+the scaled time while the menus continue on real time.
 
 ## 6.6 Keeping the match in a static field
 
@@ -1572,7 +1591,7 @@ Copy this into your pull request template.
 - [ ] No `UnityEngine` types, `Time` or `UnityEngine.Random` in the domain.
 - [ ] No new static state, singletons or service locators.
 - [ ] Optional consequences of another feature are Reactions, not direct calls from the core feature.
-- [ ] New systems are added to the single tick-order list, with a reason for their position.
+- [ ] New systems are registered in the match schedule, with a reason for their cadence and position.
 - [ ] Every new subscription is disposed by its owner.
 - [ ] Queries return snapshots, not components.
 - [ ] Domain states change only between actions (flag in a subscriber, `Go` in `Tick`).
@@ -1601,7 +1620,7 @@ When you see the symptom on the left, check the causes on the right first.
 | Tests pass alone but fail together | static state shared between tests | 4.2 |
 | `MissingReferenceException` after leaving a match | a subscription was never disposed | 4.4 |
 | Hits or interactions "lag one frame" | systems in the wrong tick order | 4.3 |
-| A new system never runs | it was created but not added to the tick list | 4.5 |
+| A new system never runs | it was created without a schedule registration | 4.5 |
 | Things happen during pause | logic in `Update` or based on `Time.time` | 5.1, 5.2 |
 | GC spikes during fights | class events or commands, or allocations in a system's tick | 2.2 |
 | A hitch every time a window opens | the window instantiates its prefab on every open | 6.10 |

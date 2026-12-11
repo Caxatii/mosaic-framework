@@ -15,6 +15,7 @@ namespace Mosaic.Core
 
         public void Tick(float deltaTime)
         {
+            if (World.Prediction != null && !World.Prediction.AllowsSystem(this)) return;
             var store = World.StoreOf<T>();
             if (store == null)
                 return;
@@ -23,8 +24,8 @@ namespace Mosaic.Core
             for (var i = 0; i < store.Count; i++)
             {
                 var index = store.OwnerAt(i);
-                if (World.IsAliveAt(index))
-                    Tick(World.EntityAt(index), store.ItemAt(i), deltaTime);
+                if (World.IsAliveAt(index) && World.ShouldSimulate(index))
+                    using (World.EnterRule(this, World.EntityAt(index).Id)) Tick(World.EntityAt(index), store.ItemAt(i), deltaTime);
                 StoreGuard.Check(store, version);
             }
         }
@@ -43,6 +44,7 @@ namespace Mosaic.Core
 
         public void Tick(float deltaTime)
         {
+            if (World.Prediction != null && !World.Prediction.AllowsSystem(this)) return;
             var first = World.StoreOf<T1>();
             var second = World.StoreOf<T2>();
             if (first == null || second == null)
@@ -54,8 +56,8 @@ namespace Mosaic.Core
                 for (var i = 0; i < first.Count; i++)
                 {
                     var index = first.OwnerAt(i);
-                    if (World.IsAliveAt(index) && second.Get(index) is { } other)
-                        Tick(World.EntityAt(index), first.ItemAt(i), other, deltaTime);
+                    if (World.IsAliveAt(index) && World.ShouldSimulate(index) && second.Get(index) is { } other)
+                        using (World.EnterRule(this, World.EntityAt(index).Id)) Tick(World.EntityAt(index), first.ItemAt(i), other, deltaTime);
                     StoreGuard.Check(first, version);
                 }
             }
@@ -65,8 +67,8 @@ namespace Mosaic.Core
                 for (var i = 0; i < second.Count; i++)
                 {
                     var index = second.OwnerAt(i);
-                    if (World.IsAliveAt(index) && first.Get(index) is { } other)
-                        Tick(World.EntityAt(index), other, second.ItemAt(i), deltaTime);
+                    if (World.IsAliveAt(index) && World.ShouldSimulate(index) && first.Get(index) is { } other)
+                        using (World.EnterRule(this, World.EntityAt(index).Id)) Tick(World.EntityAt(index), other, second.ItemAt(i), deltaTime);
                     StoreGuard.Check(second, version);
                 }
             }
@@ -87,6 +89,7 @@ namespace Mosaic.Core
 
         public void Tick(float deltaTime)
         {
+            if (World.Prediction != null && !World.Prediction.AllowsSystem(this)) return;
             var first = World.StoreOf<T1>();
             var second = World.StoreOf<T2>();
             var third = World.StoreOf<T3>();
@@ -97,8 +100,8 @@ namespace Mosaic.Core
             for (var i = 0; i < first.Count; i++)
             {
                 var index = first.OwnerAt(i);
-                if (World.IsAliveAt(index) && second.Get(index) is { } b && third.Get(index) is { } c)
-                    Tick(World.EntityAt(index), first.ItemAt(i), b, c, deltaTime);
+                if (World.IsAliveAt(index) && World.ShouldSimulate(index) && second.Get(index) is { } b && third.Get(index) is { } c)
+                    using (World.EnterRule(this, World.EntityAt(index).Id)) Tick(World.EntityAt(index), first.ItemAt(i), b, c, deltaTime);
                 StoreGuard.Check(first, version);
             }
         }

@@ -317,8 +317,7 @@ namespace CoinRush.Movement
 ```
 
 `EntitySystem<Mover, Position>` finds every entity with both components and calls your `Tick` for each, without
-creating garbage. Unlike handlers, systems do **not** start working when created: you will add them to a tick list
-in step 4.
+creating garbage. In step 4 you register the system with the match schedule.
 
 ### 2.5 Queries: how the outside world reads
 
@@ -598,7 +597,7 @@ namespace CoinRush.Coins
 
 ## Step 4. The match: putting it all together
 
-So far we have parts. Something has to create them, connect them and tick the systems every frame. That something
+So far we have parts. Something has to create them, connect them and advance the simulation. That something
 is the **composition root**: one class where the whole game world is assembled. In Coin Rush it is the match.
 
 ### 4.1 Spawning the field
@@ -676,7 +675,8 @@ namespace CoinRush
 {
     public sealed class CoinRushMatch
     {
-        private readonly ISystem[] _systems;
+        private readonly FixedStepClock _clock = new FixedStepClock();
+        private readonly SystemSchedule _schedule = new SystemSchedule();
 
         public CoinRushMatch(EntityDefinition player, EntityDefinition coin, int seed, ILog log = null, bool strict = false)
         {
@@ -697,11 +697,8 @@ namespace CoinRush
             Field = new FieldOperations(world, movementOperations, coinOperations, player, coin, seed);
 
             // Tick order: move first, then pick up coins at the new position.
-            _systems = new ISystem[]
-            {
-                movementSystem,
-                pickupSystem,
-            };
+            _schedule.EveryTick(movementSystem);
+            _schedule.EveryTick(pickupSystem);
 
             // What the outside world may read.
             Movement = new MovementQueries(world);
@@ -713,7 +710,7 @@ namespace CoinRush
         public CoinQueries Coins { get; }
 
         public EntityId Player { get; private set; }
-        public float Time { get; private set; }
+        public float Time => (float)_clock.TickIndex / _clock.TicksPerSecond;
 
         internal FieldOperations Field { get; }
 
@@ -724,14 +721,22 @@ namespace CoinRush
                 Field.ScatterCoins(coinCount);
             });
 
-        public void Tick(float deltaTime)
-        {
-            if (deltaTime <= 0)
-                return;
+        public float Alpha => _clock.Alpha;
+        public event System.Action BeforeFixedTick;
+        public event System.Action AfterFixedTick;
 
-            Time += deltaTime;
-            foreach (var system in _systems)
-                Context.Simulation.Tick(system, deltaTime);
+        public int Advance(double elapsedSeconds, System.Func<bool> stop = null) =>
+            _clock.Advance(elapsedSeconds, RunFixedTick, stop);
+
+        public void Step() => _clock.Step(RunFixedTick);
+
+        private void RunFixedTick()
+        {
+            BeforeFixedTick?.Invoke();
+            Context.Commands.Recording?.RecordTick(_clock.StepSeconds);
+            Context.Scheduler.Tick(_clock.TickIndex, _clock.TicksPerSecond);
+            _schedule.Tick(Context.Simulation, _clock.TickIndex, _clock.TicksPerSecond);
+            AfterFixedTick?.Invoke();
         }
     }
 }
@@ -745,10 +750,13 @@ This class is worth reading slowly, because every Mosaic game has one like it.
   If you get it wrong, the code doesn't compile, which is exactly what we want.
 - **Handlers connect themselves.** `new MovementCommandHandler(...)` registers it on the command bus; we don't
   need to keep it.
-- **Systems don't.** A system runs only if it is in `_systems`. Forgetting to add one is a silent bug: the game
-  compiles and the system never runs.
+- **Systems are registered explicitly.** A system runs when its registration in `SystemSchedule` is due.
+- **One-shot domain actions run before systems.** Use `Context.Scheduler` when a feature needs to run an action
+  after a fixed delay or once a domain condition is met. Coin Rush has no scheduled one-shot actions.
+- **The clock accumulates elapsed game time.** One rendered frame may run zero, one or several fixed steps. The
+  default clock runs at 60 ticks per game second and carries any backlog forward after the per-frame cap.
 - **The tick order is written down in one place,** with the reason. Pick up after moving, so the player collects a
-  coin the same frame they reach it.
+  coin on the same simulation tick they reach it.
 - **`Simulation.Run` and `Simulation.Tick`** wrap work into an *action*: changes are buffered while it runs, and
   events are delivered when it ends. Always change the world inside an action.
 - **Only Queries are public.** The UI can read `Movement` and `Coins` and send commands through
@@ -803,10 +811,10 @@ namespace CoinRush.Tests
             return id;
         }
 
-        private void Tick(float seconds)
+        private void Step(int count)
         {
-            for (var time = 0f; time < seconds; time += 0.02f)
-                _match.Tick(0.02f);
+            for (var tick = 0; tick < count; tick++)
+                _match.Step();
         }
 
         [Test]
@@ -815,7 +823,7 @@ namespace CoinRush.Tests
             SpawnCoinAt(new Vector2(2, 0));
 
             var result = _match.Context.Commands.Send(new MoveCommand(_match.Player, Vector2.UnitX));
-            Tick(1);
+            Step(60);
 
             Assert.That(result.IsOk);
             Assert.That(_collected, Has.Count.EqualTo(1));
@@ -829,7 +837,7 @@ namespace CoinRush.Tests
         {
             SpawnCoinAt(new Vector2(2, 0));
 
-            Tick(1);
+            Step(60);
 
             Assert.That(_collected, Is.Empty);
             Assert.That(_match.Coins.CoinsLeft, Is.EqualTo(1));
@@ -842,7 +850,7 @@ namespace CoinRush.Tests
             _match.Context.Simulation.Run(() => second = _match.Field.SpawnPlayer().Id);
             SpawnCoinAt(new Vector2(0.3f, 0));
 
-            Tick(0.02f);
+            Step(1);
 
             Assert.That(_collected, Has.Count.EqualTo(1));
             Assert.That(_match.Coins.CoinsOf(_match.Player) + _match.Coins.CoinsOf(second), Is.EqualTo(5));
@@ -999,7 +1007,8 @@ What each part does:
 - **`CatchUp()`** creates views for entities that existed before the view was created. The match was started
   before `MatchView`, so without this call the player and the coins would be invisible.
 - **`LateTick`** reads positions from Queries every frame and moves the views. Reading every frame is right for
-  things that change continuously, like positions.
+  things that change continuously, like positions. For smooth motion between fixed ticks, capture the two latest
+  positions from Queries in `AfterFixedTick` and interpolate between them with `Match.Alpha` in `LateTick`.
 - **The score** listens to `CoinCollected`. Listening to an event is right for things that change at a moment.
   The event already has the total, so there is no need to ask the game.
 - **`Dispose`** releases everything: the subscription, the spawner, the feed and the pool (which destroys the
@@ -1017,30 +1026,40 @@ using UnityEngine.InputSystem;
 
 namespace CoinRush.View
 {
-    public sealed class PlayerInput
+    public sealed class PlayerInput : System.IDisposable
     {
         private readonly CoinRushMatch _match;
+        private Vector2 _direction;
         private Vector2 _sent;
 
-        public PlayerInput(CoinRushMatch match) => _match = match;
-
-        public void Tick()
+        public PlayerInput(CoinRushMatch match)
         {
+            _match = match;
+            _match.BeforeFixedTick += Consume;
+        }
+
+        public void CaptureFrame()
+        {
+            _direction = Vector2.Zero;
             if (Keyboard.current is not { } keyboard)
                 return;
 
-            var direction = Vector2.Zero;
-            if (keyboard.aKey.isPressed) direction.X -= 1;
-            if (keyboard.dKey.isPressed) direction.X += 1;
-            if (keyboard.sKey.isPressed) direction.Y -= 1;
-            if (keyboard.wKey.isPressed) direction.Y += 1;
+            if (keyboard.aKey.isPressed) _direction.X -= 1;
+            if (keyboard.dKey.isPressed) _direction.X += 1;
+            if (keyboard.sKey.isPressed) _direction.Y -= 1;
+            if (keyboard.wKey.isPressed) _direction.Y += 1;
+        }
 
-            if (direction == _sent)
+        private void Consume()
+        {
+            if (_direction == _sent)
                 return;
 
-            _sent = direction;
-            _match.Context.Commands.Send(new MoveCommand(_match.Player, direction));
+            _sent = _direction;
+            _match.Context.Commands.Send(new MoveCommand(_match.Player, _sent));
         }
+
+        public void Dispose() => _match.BeforeFixedTick -= Consume;
     }
 }
 ```
@@ -1048,8 +1067,8 @@ namespace CoinRush.View
 The input doesn't move anything. It tells the game what the player wants and lets the game decide. That's why an
 AI, a replay or a network player can control an entity exactly the same way: they all send `MoveCommand`.
 
-It only sends a command when the direction changes. Sending one every frame would also work, but this keeps a
-match recording short and readable.
+The presenter samples the held direction every frame. At a tick boundary, it sends a command only if the
+direction changed. A frame without a tick still updates the sampled direction.
 
 ### 6.4 Run it
 
@@ -1086,13 +1105,17 @@ namespace CoinRush.View
 
         private void Update()
         {
-            _input.Tick();
-            _match.Tick(Time.deltaTime);
+            _input.CaptureFrame();
+            _match.Advance(Time.deltaTime);
         }
 
         private void LateUpdate() => _view.LateTick();
 
-        private void OnDestroy() => _view?.Dispose();
+        private void OnDestroy()
+        {
+            _input?.Dispose();
+            _view?.Dispose();
+        }
     }
 }
 ```
@@ -1198,7 +1221,7 @@ namespace CoinRush.Flow
 
         protected override void Tick(float deltaTime)
         {
-            Match.Tick(deltaTime);
+            Match.Advance(deltaTime, stop: () => Match.Time >= Duration);
 
             if (Match.Time < Duration)
                 return;
@@ -1235,8 +1258,7 @@ Things to notice:
   double-clicks "Play again", the second click hits a state that's already gone and is safely ignored.
 - **The match is ticked by `PlayState`**, not by a `MonoBehaviour`. When the game leaves `PlayState`, the match
   stops ticking. Nobody has to remember to stop it.
-- **`PlayState.Tick` checks the time after ticking the match** and only then changes state. Changing state in the
-  middle of a tick (for example, from an event listener) would end the match while the world is half-updated.
+- **`PlayState.Tick` stops the batch at the time limit** and changes state after the last tick has completed.
 - **The match starts in `OnEnter`**, not in the constructor and not in a screen. The constructor only stores what it
   was given; a state does its work only while it is active.
 - **The best score is a game rule,** so it lives in the domain (`GameFlowContext.BestScore`), not in the results screen.
@@ -1408,7 +1430,7 @@ namespace CoinRush.View
             _input = new PlayerInput(_state.Match);
         }
 
-        protected override void Tick(float deltaTime) => _input.Tick();
+        protected override void Tick(float deltaTime) => _input.CaptureFrame();
 
         protected override void LateTick(float deltaTime)
         {
@@ -1416,7 +1438,11 @@ namespace CoinRush.View
             _view.Timer.text = $"{_state.TimeLeft:0}";
         }
 
-        protected override void Exit() => _match.Dispose();
+        protected override void Exit()
+        {
+            _input.Dispose();
+            _match.Dispose();
+        }
     }
 
     public sealed class ResultScreen : UiScreen
@@ -1591,9 +1617,9 @@ You now know every part of a Mosaic game. A few ideas to practice, roughly from 
 1. **Keep the player on the field.** Clamp the position in `MovementOperations.Advance` to the field size. Write a
    test first: "a player walking left for 10 seconds stays inside the field".
 2. **Spawn coins over time.** A `CoinSpawnSystem` with a timer that calls `FieldOperations.ScatterCoins(1)` every
-   two seconds. Remember to add it to the tick list.
+   two seconds. Register it with the match schedule.
 3. **A pause window.** A `UiWindow` with `HoldsPause => true`, opened with Escape from `PlayScreen.HandleEscape`.
-   `PlayState` needs a `HoldPause()` method and should skip `Match.Tick` while paused. See *Design Guide 6.5*.
+   `PlayState` needs a `HoldPause()` method and should pass zero elapsed time to `Match.Advance` while paused. See *Design Guide 6.5*.
 4. **Enemies that also collect coins.** Give an enemy a `Mover` and a `Wallet` in its config, and a system that sends
    it `MoveCommand`s toward the nearest coin. You will find that coins need no changes at all.
 5. **Save the best score.** Use `FileDataStorage` from `Mosaic.Infrastructure` behind the `IDataStorage`

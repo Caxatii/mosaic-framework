@@ -23,8 +23,15 @@ namespace Mosaic.Core
 
         protected World World { get; }
 
-        protected void On<T>(Action<T> handler) where T : struct, IEvent =>
-            _subscriptions.Add(_events.Subscribe(handler));
+        protected void On<T>(Action<T> handler) where T : struct, IEvent
+        {
+            if (handler == null) throw new ArgumentNullException(nameof(handler));
+            _subscriptions.Add(_events.Subscribe<T>(message =>
+            {
+                if (World.IsPrediction && !World.Prediction.AllowsReaction(GetType())) return;
+                using (World.EnterReaction(this)) handler(message);
+            }));
+        }
 
         public void Dispose()
         {

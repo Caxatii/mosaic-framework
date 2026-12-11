@@ -159,7 +159,8 @@ Changing components during a `foreach` over `Query` or inside an `EntitySystem` 
 ## 6. Assembling the world and tick order
 
 The domain composition root (for example, a match class) creates a `GameplayContext`, then Operations, Evaluators,
-systems, handlers and reactions bottom-up along the dependency graph, and defines the tick order of systems.
+systems, handlers and reactions bottom-up along the dependency graph. It registers gameplay systems in a
+`SystemSchedule` and advances the match's `FixedStepClock` with elapsed game time.
 
 Two approaches are fine, and moving between them is mechanical:
 
@@ -171,8 +172,15 @@ Two approaches are fine, and moving between them is mechanical:
 Either way, three rules hold:
 1. **The public face of the match stays the same** (`match.Combat`, `match.Inventory`, `match.Context`), so
    presentation and tests do not notice the switch.
-2. **Tick order is defined in one place**, never a mix of an array and self-registering systems.
+2. **The match declares system order and cadence in one place.** Due systems run in registration order, each as
+   its own simulation action.
 3. **Dependencies stay explicit in constructors.** A module is a grouping, not a service locator.
+
+Capture input each rendered frame and apply it as commands at the start of a fixed tick. Record the tick, then
+run `GameplayContext.Scheduler` before the due systems. Live play and replay use the same scheduler phase.
+For smooth rendering,
+capture the previous and current positions after completed ticks and interpolate them in the view using
+`FixedStepClock.Alpha`. For a new entity or a discontinuity such as a teleport, start from the new position.
 
 ## 7. Adding a feature
 
@@ -186,7 +194,7 @@ Using loot as an example:
    - logic over time → an `EntitySystem<…>`;
    - a response to another feature's event → a `Reaction` (loot: `EntityDied` → drop items).
 4. **Reading from outside**: Queries that return snapshots (`readonly struct`), not components.
-5. **Assembly**: create it in the composition root and put its systems into the tick order.
+5. **Assembly**: create it in the composition root and register its systems with the schedule.
 6. **Test**: build the world without Unity, run the action through a command or `Simulation.Run`, check events or
    Queries.
 7. **Presentation**: a presenter subscribes to events through an `EventFeed` and reads Queries, input goes out
@@ -228,15 +236,18 @@ var text = ReplayFormat.Write(recording);
 var fingerprint = WorldFingerprint.Of(context.World);
 
 // replay: a fresh world from the same starting point
-var divergence = ReplayFormat.Read(text).Play(newContext.Commands, match.Tick);
+var divergence = ReplayFormat.Read(text).Play(newMatch.Context.Commands, _ => newMatch.Step());
 Assert.That(divergence, Is.Null, divergence?.ToString());
-Assert.That(WorldFingerprint.Of(newContext.World), Is.EqualTo(fingerprint));
+Assert.That(WorldFingerprint.Of(newMatch.Context.World), Is.EqualTo(fingerprint));
 ```
 
 `Play` compares the result of every command and reports the first one that differs. `WorldFingerprint` compares the
 final world, and `WorldFingerprint.Describe` dumps it as text for a diff.
 
-Limits: a match repeats **within the same build and content**; time steps are recorded as they were.
+For a fixed-step match, record one marker per tick and replay each marker as exactly one tick. Preserve the order
+of external commands and their position relative to the tick markers. Floating-point game math is deterministic
+for the same ordered input and initial state on the same platform, build and content. When migrating a game
+from variable-step recording, keep an explicit legacy playback path that applies the original deltas.
 
 ## 9. Tests and performance
 
@@ -249,10 +260,10 @@ Limits: a match repeats **within the same build and content**; time steps are re
 - Components live in **sparse sets** (`ComponentStore<T>`): `Get<T>` and `Has<T>` are O(1).
 - `foreach` over `Query<…>` and `EntitySystem<…>` ticks **do not allocate**: the smallest store drives the loop,
   the others are checked by index.
-- Reference numbers on .NET (Release): a two-component `EntitySystem` takes about 60 µs per frame for 5,000 entities
-  and about 320 µs for 50,000. Mono in the editor is several times slower.
+- Reference numbers on .NET (Release): a two-component `EntitySystem` takes about 60 us per frame for 5,000 entities
+  and about 320 us for 50,000. Mono in the editor is several times slower.
 - Spawning and destroying inside actions allocates only the components themselves: a projectile with three parts
-  costs about 1.6 µs and 128 bytes for spawn and destroy together (.NET, Release). Pooling components is not worth
+  costs about 1.6 us and 128 bytes for spawn and destroy together (.NET, Release). Pooling components is not worth
   its risks at that cost.
 - Components are classes, so cache use is worse than in DOTS. The target is thousands to tens of thousands of
   entities, not hundreds of thousands.

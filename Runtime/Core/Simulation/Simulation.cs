@@ -30,9 +30,17 @@ namespace Mosaic.Core
         private readonly System.Collections.Generic.Dictionary<Type, string> _systemNames = new System.Collections.Generic.Dictionary<Type, string>();
 
         public bool IsRunning => _depth > 0;
+        /// <summary>Set the fixed tick before external input; network drivers and replay set this automatically.</summary>
+        public void BeginTick(long tick)
+        {
+            _world.EnsureWritable();
+            if (tick <= 0 || IsRunning) throw new InvalidOperationException("Begin a positive tick between simulation actions.");
+            _world.SimulationTick = tick;
+        }
 
         public void Run(Action action)
         {
+            _world.EnsureWritable();
             if (_depth > 0)
             {
                 action();
@@ -58,6 +66,7 @@ namespace Mosaic.Core
 
         public TResult Run<TState, TResult>(Func<TState, TResult> action, TState state)
         {
+            _world.EnsureWritable();
             if (_depth > 0)
                 return action(state);
 
@@ -79,6 +88,9 @@ namespace Mosaic.Core
 
         public void Tick(ISystem system, float deltaTime)
         {
+            _world.EnsureWritable();
+            if (_world.Prediction != null && !_world.Prediction.AllowsSystem(system))
+                return;
             if (_depth > 0)
             {
                 TickProfiled(system, deltaTime);
@@ -106,6 +118,7 @@ namespace Mosaic.Core
 
         private void TickProfiled(ISystem system, float deltaTime)
         {
+            using var action = _world.EnterSystem(system);
             var profiler = Profiler;
             if (profiler == null)
             {

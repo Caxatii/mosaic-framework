@@ -8,6 +8,8 @@ namespace Mosaic.Core
         public readonly EntityId Id;
         public readonly World World;
 
+        public EntityFlags Flags => new EntityFlags(this);
+
         public Entity(EntityId id, World world)
         {
             Id = id;

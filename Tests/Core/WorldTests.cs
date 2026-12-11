@@ -1,3 +1,5 @@
+using System;
+using System.Collections.Generic;
 using System.Linq;
 using NUnit.Framework;
 
@@ -70,6 +72,37 @@ namespace Mosaic.Core.Tests
                 world.Flush();
                 Assert.That(world.DrainDestroyed(), Is.EqualTo(new[] { entity.Id }));
             }
+        }
+
+        [Test]
+        public void Applied_component_changes_report_replacements_and_removals_once()
+        {
+            var world = new World();
+            var entity = world.Spawn(1);
+            var changed = new List<(EntityId, Type)>();
+            world.ComponentChanged += (id, type) => changed.Add((id, type));
+            var first = new Marker();
+            entity.Add(first);
+
+            var replacement = new Marker();
+            using (world.Defer())
+            {
+                entity.Add(replacement);
+                Assert.That(changed, Has.Count.EqualTo(1));
+                Assert.That(entity.Get<Marker>(), Is.SameAs(first));
+            }
+
+            world.Flush();
+            Assert.That(entity.Get<Marker>(), Is.SameAs(replacement));
+            entity.Add(replacement);
+            entity.Remove<Marker>();
+            entity.Remove<Marker>();
+            Assert.That(changed, Is.EqualTo(new[]
+            {
+                (entity.Id, typeof(Marker)),
+                (entity.Id, typeof(Marker)),
+                (entity.Id, typeof(Marker))
+            }));
         }
 
         [Test]

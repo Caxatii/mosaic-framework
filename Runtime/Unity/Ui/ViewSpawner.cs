@@ -23,6 +23,15 @@ namespace Mosaic.Ui
 
             _subscriptions.Add(events.Subscribe<EntitySpawned>(m => Refresh(m.Entity)));
             _subscriptions.Add(events.Subscribe<EntityDestroyed>(m => Hide(m.Entity)));
+            _subscriptions.Add(events.Subscribe<EntityReconciled>(m =>
+            {
+                if (Views.Remove(m.Previous, out var view))
+                {
+                    view.Bind(m.Current);
+                    Views.Add(m.Current, m.Kind, view);
+                }
+                else Refresh(m.Current);
+            }));
         }
 
         public EntityViews Views { get; } = new EntityViews();

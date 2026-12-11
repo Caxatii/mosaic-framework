@@ -47,7 +47,7 @@ Unity 2021.3 or newer (tested on 6000.3; if something doesn't work on an older v
 In **Window > Package Manager > + > Add package from git URL**, with the version you want after `#`:
 
 ```
-https://github.com/Caxatii/mosaic-framework.git#v0.2.0
+https://github.com/Caxatii/mosaic-framework.git#v0.3.0
 ```
 
 Without `#v…` you get the latest `main`, which may contain unreleased changes. To update, change the tag in
@@ -164,7 +164,30 @@ enemy.Add(new Health(30));
 var result = context.Commands.Send(new HitCommand(enemy.Id, 10)); // Ok, logs "Entity(0:0) took 10"
 ```
 
-In a real game the assembly lives in one composition root (a match class) that also owns the tick order of systems.
+In a real game the composition root (a match class) owns a `FixedStepClock` and registers systems in a
+`SystemSchedule`. The clock turns elapsed game time into fixed simulation steps. Each due system runs as an
+action in registration order. `GameplayContext.Scheduler` runs one-shot domain actions before systems on each
+tick. See [fixed-step simulation](Documentation~/Reference.md#fixedstepclock-and-systemschedule) and
+[DomainScheduler](Documentation~/Reference.md#domainscheduler).
+
+## Networking
+
+Selective whole-model replication and opt-in prediction run existing game rules in independent contexts.
+NetworkProfile declares whole-model grants, held input, one-shot actions, event visibility and prediction.
+Replication and prediction support Allow/Deny defaults with explicit exceptions. A generated NetworkModelCatalog
+separates known wire formats from permissions; Event<T>() checks all entity references against the recipient policy.
+NetworkServerSession and NetworkClientSession own clocks, bootstrap, resend, replay and final action outcomes.
+Tick-aligned firing predicts weapon state and projectile travel. Explicit spawn/despawn policies bound reversible
+entity changes; automatic creation identities reconcile existing views with server entities. PredictEvent<T>()
+plays selected local cues immediately and suppresses replay and authority echoes. Damage remains authoritative.
+Register models with Allow<T>() and commands with ContinuousInput<T>() / Action<T>(); the build generates complete state IO and
+wire contracts from their fields. Custom codecs remain optional extensions; wire IDs are automatic and order independent.
+Bounded input history, authoritative restore/replay, command receipts, binary packets, and stream framing are
+documented in [Networking](Documentation~/Networking.md). In this repository, open
+`pwsh -File Tools/NetworkReview.ps1 -Mode Build` followed by `-Mode Play` for a server and two playable clients.
+The ordinary game menu also offers Host multiplayer and Join server. Open
+**Mosaic > Networking > Arena Network Review** for the real game with independent clients and late join, or
+**Mosaic > Networking > Prediction Demo** to compare immediate local movement with delayed authority.
 
 ## Tests
 

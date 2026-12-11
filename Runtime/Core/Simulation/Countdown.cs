@@ -7,6 +7,7 @@ namespace Mosaic.Core
     /// new value, so a model keeps it in a private field and its internal methods replace it.
     /// <c>_cooldown = _cooldown.Advance(deltaTime);</c>
     /// </summary>
+    [NetworkSerializable]
     public readonly struct Countdown : IEquatable<Countdown>
     {
         private const float Tolerance = 1e-5f;

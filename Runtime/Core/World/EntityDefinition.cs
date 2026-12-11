@@ -3,12 +3,31 @@ using System.Collections.Generic;
 
 namespace Mosaic.Core
 {
+    [NetworkReference]
     public interface IEntityPart
     {
         IModel CreateModel();
     }
 
+    internal interface IEntityFlagDefinition
+    {
+        void Apply(Entity entity);
+    }
+
+    /// <summary>A serialized entity part that sets a flag during spawning.</summary>
     [Serializable]
+    public abstract class EntityFlagDefinition<T> : IEntityPart, IEntityFlagDefinition where T : unmanaged, Enum
+    {
+        protected abstract T Flag { get; }
+
+        void IEntityFlagDefinition.Apply(Entity entity) => entity.Flags.Add(Flag);
+
+        IModel IEntityPart.CreateModel() =>
+            throw new InvalidOperationException("A flag definition must be applied to an entity during spawning.");
+    }
+
+    [Serializable]
+    [NetworkSerializable]
     public struct EntityRef : IEquatable<EntityRef>
     {
         public int Id;
